@@ -91,7 +91,7 @@ function AppContent() {
               Explore expenses, budgets, and savings goals with sample data. This public demo stores data in your browser and does not connect to real bank accounts. Do not enter real financial or personal information.
             </p>
             <Button className="w-full" disabled={isStartingDemo} onClick={startPublicDemo}>
-              {isStartingDemo ? "Starting demo." : "Explore demo"}
+              {isStartingDemo ? "Starting demo..." : "Explore demo"}
             </Button>
           </Card>
         </div>
@@ -120,7 +120,7 @@ function AppContent() {
     <DashboardLayout>
       {IS_PUBLIC_DEMO && (
         <p role="status" className="mb-4 rounded-lg bg-indigo-50 dark:bg-indigo-950 p-3 text-xs text-indigo-800 dark:text-indigo-200">
-          Public demo � Sample data and browser storage only. Do not enter real personal or financial information.
+          Public demo - sample data and browser storage only. Do not enter real personal or financial information.
         </p>
       )}
       {activeView === "dashboard" && <DashboardView />}
