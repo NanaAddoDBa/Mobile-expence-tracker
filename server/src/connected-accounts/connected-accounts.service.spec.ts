@@ -253,54 +253,68 @@ describe("ConnectedAccountsService", () => {
     expect(prisma.consentRecord.create).toHaveBeenCalled();
   });
 
-  it("syncs booked inflow and outflow records while staging pending transactions", async () => {
-    const { prisma, service } = createService();
+  afterEach(() => {
+		jest.useRealTimers();
+  });
 
-    await expect(
-      service.importTransactions("user-1", "connection-1"),
-    ).resolves.toMatchObject({
-      importedCount: 2,
-      importedExpenseCount: 1,
-      importedIncomeCount: 1,
-      pendingCount: 1,
-      skippedDuplicateCount: 1,
-      failedCount: 0,
-      syncRunId: "sync-run-1",
-    });
-    expect(prisma.externalTransaction.create).toHaveBeenCalledTimes(3);
-    expect(prisma.expense.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        merchant: "Aldi",
-        amountMinor: 2475,
-        entrySource: "CONNECTED_ACCOUNT",
-        sourceAccountId: "connection-1",
-      }),
-    });
-    expect(prisma.income.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        source: "Example Employer",
-        amountMinor: 250000,
-        category: "SALARY",
-        entrySource: "CONNECTED_ACCOUNT",
-      }),
-    });
-    expect(prisma.externalAccount.update).toHaveBeenCalledWith({
-      where: { id: "external-account-1" },
-      data: {
-        currentBalanceMinor: 123456,
-        availableBalanceMinor: 120000,
-        balanceUpdatedAt: expect.any(Date),
-      },
-    });
-    expect(prisma.accountSyncRun.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          status: "COMPLETED",
-          importedCount: 2,
-          providerRequestCount: 3,
-        }),
-      }),
-    );
+  it("blocks imports when bank consent reaches its expiry time", async () => {
+		jest.useFakeTimers({ now: new Date("2026-11-05T00:00:00.000Z") });
+		const { goCardless, service } = createService();
+		await expect(
+			service.importTransactions("user-1", "connection-1"),
+		).rejects.toThrow("Bank consent has expired");
+		expect(goCardless.getRequisition).not.toHaveBeenCalled();
+  });
+
+  it("syncs booked inflow and outflow records while staging pending transactions", async () => {
+		jest.useFakeTimers({ now: new Date("2026-08-08T12:00:00.000Z") });
+		const { prisma, service } = createService();
+
+		await expect(
+			service.importTransactions("user-1", "connection-1"),
+		).resolves.toMatchObject({
+			importedCount: 2,
+			importedExpenseCount: 1,
+			importedIncomeCount: 1,
+			pendingCount: 1,
+			skippedDuplicateCount: 1,
+			failedCount: 0,
+			syncRunId: "sync-run-1",
+		});
+		expect(prisma.externalTransaction.create).toHaveBeenCalledTimes(3);
+		expect(prisma.expense.create).toHaveBeenCalledWith({
+			data: expect.objectContaining({
+				merchant: "Aldi",
+				amountMinor: 2475,
+				entrySource: "CONNECTED_ACCOUNT",
+				sourceAccountId: "connection-1",
+			}),
+		});
+		expect(prisma.income.create).toHaveBeenCalledWith({
+			data: expect.objectContaining({
+				source: "Example Employer",
+				amountMinor: 250000,
+				category: "SALARY",
+				entrySource: "CONNECTED_ACCOUNT",
+			}),
+		});
+		expect(prisma.externalAccount.update).toHaveBeenCalledWith({
+			where: { id: "external-account-1" },
+			data: {
+				currentBalanceMinor: 123456,
+				availableBalanceMinor: 120000,
+				balanceUpdatedAt: expect.any(Date),
+			},
+		});
+		expect(prisma.accountSyncRun.update).toHaveBeenCalledWith(
+			expect.objectContaining({
+				data: expect.objectContaining({
+					status: "COMPLETED",
+					importedCount: 2,
+					providerRequestCount: 3,
+				}),
+			}),
+		);
   });
 
   it("rejects overlapping sync attempts using the database lease", async () => {
