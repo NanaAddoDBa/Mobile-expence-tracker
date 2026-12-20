@@ -8,13 +8,15 @@ const excluded =
 	/(?:^|\/)(?:__tests__|tests?|fixtures?|stories|mocks|node_modules|__mocks__|\.storybook)\/|\.(?:test|spec|stories|d)\.[jt]sx?$/;
 
 // Follow application imports, including lazy routes. Do not execute project code.
-export function inspectApp(root, entries) {
+export function inspectApp(root, entries, workspace = root) {
 	const pkg = JSON.parse(read(join(root, "package.json")));
 	const declared = new Set(
 		Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }),
 	);
 	if (!entries.length) throw new Error("Missing public application entry");
 	const files = new Map();
+	const edges = new Map();
+	const external = new Map();
 	const imports = new Set();
 	const pending = entries.map((file) => resolve(root, file));
 	while (pending.length) {
@@ -33,6 +35,8 @@ export function inspectApp(root, entries) {
 			continue;
 		const text = read(path).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
 		files.set(name, text);
+		edges.set(name, []);
+		external.set(name, []);
 		for (const match of text.matchAll(
 			/(?:\b(?:import|export)\s+(?!type\b)(?:[^;"'\x60]*?\s+from\s*)?|\b(?:import|require)\s*\(\s*|@import\s*)["']([^"']+)["']/g,
 		)) {
@@ -42,7 +46,10 @@ export function inspectApp(root, entries) {
 					.split("/")
 					.slice(0, spec.startsWith("@") ? 2 : 1)
 					.join("/");
-				if (declared.has(lib)) imports.add(lib);
+				if (declared.has(lib)) {
+					imports.add(lib);
+					external.get(name).push(lib);
+				}
 				continue;
 			}
 			const base = spec.startsWith("@/")
@@ -59,6 +66,9 @@ export function inspectApp(root, entries) {
 							lstatSync(candidate).isFile(),
 					);
 				if (file) {
+					edges
+						.get(name)
+						.push(relative(root, file).split(sep).join("/"));
 					pending.push(file);
 					break;
 				}
@@ -78,11 +88,47 @@ export function inspectApp(root, entries) {
 		.map(([, s]) => s)
 		.join("\n");
 	const typescript = [...files.keys()].some((n) => /\.tsx?$/.test(n));
-	return { source, ui, imports, typescript, declared, files };
+	// Track only modules reached through the public entry graph. Private subtrees
+	// cannot contribute unfamiliar labels, even via a neutrally named child.
+	const visible = new Set();
+	const visit = (name) => {
+		if (
+			visible.has(name) ||
+			!files.has(name) ||
+			/(?:^|\/|[._-])(?:admin|studio|internal|auth|private|sandbox|dev|experiments?|staff|restricted|fixtures?|mocks?|server)(?:[./_-]|$)/.test(
+				name.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase(),
+			)
+		)
+			return;
+		visible.add(name);
+		for (const child of edges.get(name) ?? []) visit(child);
+	};
+	for (const entry of entries) visit(entry);
+	const controls = [...visible]
+		.filter((file) => /\.[jt]sx?$/.test(file))
+		.map((file) => files.get(file));
+	const runtime = new Set(
+		[...visible].flatMap((name) => external.get(name) ?? []),
+	);
+	const discovered = lockedPackages(
+		root,
+		runtime,
+		pkg.dependencies ?? {},
+		workspace,
+	);
+	return {
+		source,
+		ui,
+		imports,
+		typescript,
+		declared,
+		files,
+		controls,
+		discovered,
+	};
 }
 
-// Publish only known technology names and user-facing phrases. No arbitrary
-// source strings, package scopes or private identifiers reach the public file.
+// Prefer curated names and wording when available.
 const packages = new Map(
 	Object.entries({
 		"@tanstack/react-query": "TanStack Query",
@@ -169,6 +215,183 @@ const packages = new Map(
 	}),
 );
 
+// Discover short, literal labels only on controls with an action or destination.
+// Keep their exact wording instead of inferring behavior from implementation names.
+const restricted =
+	/\b(?:terms|privacy|personal|deletion|profile|menu|private|internal|secret|confidential|admin\w*|staff|studio|test|mock|preview-only|beta|debug|token|key|password|credential\w*|auth|email|address|phone|account|sign|log|session|disabled|unavailable|pending|experimental|prototype|soon|staging|hidden|development|demo|sandbox|delete|reset|clear|remove|revoke|payment|pay|confirm|cancel)\b/i;
+const navigation =
+	/^(?:skip|copy|review order|close|back|next|previous|continue|try|retry|go|visit|return|see|learn|select|dismiss|hide|toggle|finish|more|choose|check|accept|save changes|load more|contact|my|all|our|your|the)\b/i;
+
+function discoverControls(sources) {
+	const candidates = new Map();
+	for (const source of sources) {
+		const html = source.replace(
+			/<!--[\s\S]*?-->|<(script|style|template|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi,
+			"",
+		);
+		const hidden = [];
+		// Read tags without evaluating attributes. The arrow in an inline handler is not a closing bracket.
+		const tags = /<(\/?)([A-Za-z][\w.:-]*)\b((?:=>|[^<>])*)>/g;
+		for (const match of html.matchAll(tags)) {
+			const [tag, closing, name, attrs] = match;
+			const before = html.slice(
+				Math.max(0, match.index - 120),
+				match.index,
+			);
+			if (/(?:["'\x60]|\/\/[^\n]*|\bfalse\s*&&\s*\(?)\s*$/.test(before))
+				continue;
+			if (closing) {
+				if (hidden.at(-1) === name) hidden.pop();
+				continue;
+			}
+			const leaf =
+				/\/\s*$/.test(attrs) ||
+				/^(?:img|br|input|hr|source|meta|link|path|use|area|embed|wbr|track)$/.test(
+					name,
+				);
+			if (
+				hidden.length ||
+				/\b(?:hidden|disabled|aria-hidden|aria-disabled|inert|sr-only|invisible)\b|display\s*:\s*["']?none|visibility\s*:\s*["']?hidden/i.test(
+					attrs,
+				) ||
+				restricted.test(
+					(name + " " + attrs).replace(/([a-z])([A-Z])/g, "$1 $2"),
+				)
+			) {
+				if (!leaf) hidden.push(name);
+				continue;
+			}
+			const button = /^(?:button|Button|MenuItem|input)$/.test(name);
+			const link = /^(?:a|Link|NavLink)$/.test(name);
+			if (!button && !link) continue;
+			const target = attrs.match(
+				/\s(?:href|to)\s*=\s*["'](\/(?!\/)|\.\/|#)([\w/-]+)["']/,
+			)?.[2];
+			const handler =
+				/\s(?:onClick|onSelect|onPress|onclick)\s*=\s*(?!\{(?:null|false|undefined)\})[{"']/.test(
+					attrs,
+				);
+			if (!target && !handler && !/\stype=["']submit["']/.test(attrs))
+				continue;
+			const after = html.slice(
+				match.index + tag.length,
+				match.index + tag.length + 400,
+			);
+			const text = leaf
+				? null
+				: after.match(
+						/^\s*(?:<[\w.]+\b[^<>]*\/>\s*)?(?:<span>\s*)?([a-zA-Z][a-zA-Z \t\n\r-]{2,64}?)\s*<\//,
+					)?.[1];
+			const label = (
+				text ??
+				attrs.match(/\saria-label\s*=\s*["']([a-zA-Z -]+)["']/)?.[1]
+			)
+				?.trim()
+				.replace(/\s+/g, " ");
+			if (
+				!label ||
+				label.length > 42 ||
+				!/^[a-zA-Z]{2,17}(?:[ -][a-zA-Z]{2,17}){1,4}$/.test(label) ||
+				/[a-z][A-Z]|[A-Z]{6}/.test(label) ||
+				restricted.test(label) ||
+				navigation.test(label)
+			)
+				continue;
+			const key = label.toLowerCase();
+			const rank =
+				(handler ? 3 : target ? 2 : 1) +
+				(target?.replace(/[-/]/g, " ") === key ? 3 : 0);
+			if (!candidates.has(key) || candidates.get(key).rank < rank)
+				candidates.set(key, { label, rank });
+		}
+	}
+	return [...candidates.values()]
+		.sort((a, b) => b.rank - a.rank || a.label.localeCompare(b.label, "en"))
+		.map(({ label }) => label);
+}
+
+function publicName(name) {
+	return (
+		/^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/.test(name) &&
+		name.length >= 3 &&
+		name.length <= 32 &&
+		!restricted.test(name) &&
+		!/(?:^|[-.])(?:eslint|prettier|types|test|mock|lint|plugin|polyfill|cli|fonts?|icons?|helpers?|utils?)(?:[-.]|$)/.test(
+			name,
+		)
+	);
+}
+
+// A lockfile records the origin without sending dependency names to a registry.
+// Unrecognized scopes, local aliases and private mirrors are never published.
+function lockedPackages(root, imports, dependencies, workspace) {
+	const lock = join(workspace, "package-lock.json");
+	if (!existsSync(lock) || !lstatSync(lock).isFile()) return [];
+	let records;
+	try {
+		records = JSON.parse(read(lock)).packages;
+	} catch {
+		return [];
+	}
+	const prefix = relative(workspace, root).split(sep).join("/");
+	return [...imports].filter((name) => {
+		if (
+			packages.has(name) ||
+			!Object.hasOwn(dependencies, name) ||
+			!publicName(name)
+		)
+			return false;
+		const spec = dependencies[name];
+		if (!/^[~^<>=*0-9]/.test(spec) || spec.includes(":")) return false;
+		const path = "node_modules/" + name;
+		const record =
+			records?.[prefix ? prefix + "/" + path : path] ?? records?.[path];
+		return (
+			record &&
+			!record.dev &&
+			!record.link &&
+			!record.private &&
+			!record.inBundle &&
+			(!record.name || record.name === name) &&
+			/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(record.version) &&
+			/^sha512-[A-Za-z0-9+/]{86}==$/.test(record.integrity) &&
+			record.resolved ===
+				"https://registry.npmjs.org/" +
+					name +
+					"/-/" +
+					name +
+					"-" +
+					record.version +
+					".tgz"
+		);
+	});
+}
+
+// Ignore UI plumbing and the initial navigation already covered by the summary.
+const supporting = new Set([
+	"react-dom",
+	"class-variance-authority",
+	"lucide-react",
+	"clsx",
+	"tailwind-merge",
+	"tw-animate-css",
+	"cookie-parser",
+	"class-validator",
+	"class-transformer",
+	"csrf-csrf",
+	"reflect-metadata",
+	"radix-ui",
+]);
+const familiar = new Set([
+	"add expense",
+	"add goal",
+	"add income",
+	"add savings",
+	"apply suggestion",
+	"export data",
+	"stay on overview",
+]);
+
 function labels(source) {
 	const visible = source.replace(/<!--[\s\S]*?-->/g, "");
 	const pattern =
@@ -195,7 +418,16 @@ function labels(source) {
 }
 
 // Recognize actions in page headings, links and controls, not comments or prose.
-export function compose({ ui, stack, imports, sentences, actions, audience }) {
+export function compose({
+	ui,
+	stack,
+	imports,
+	sentences,
+	actions,
+	audience,
+	controls = [],
+	discovered = [],
+}) {
 	const shown = labels(ui);
 	const choices = [
 		...actions,
@@ -252,31 +484,72 @@ export function compose({ ui, stack, imports, sentences, actions, audience }) {
 		)
 			extras.push(label);
 	}
-	let summary = sentences.filter(Boolean).join(" ");
-	const additions = [];
-	for (const phrase of new Set(extras)) {
-		if (summary.toLowerCase().includes(phrase.toLowerCase())) continue;
-		const next = [...additions, phrase];
-		if (
-			(summary + " " + audience + " can also " + next.join(" and ") + ".")
-				.length <= 280
-		)
-			additions.push(phrase);
-		if (additions.length === 2) break;
+	// Preserve curated text and reserve space for newly discovered controls, even on a full card.
+	const base = sentences.filter(Boolean).join(" ");
+	const options = discoverControls(controls).filter(
+		(label) =>
+			!familiar.has(label.toLowerCase()) &&
+			!choices.some(([pattern]) =>
+				new RegExp("^(?:" + pattern + ")$", "i").test(label),
+			) &&
+			!extras.includes(label.toLowerCase()) &&
+			!base.toLowerCase().includes(label.toLowerCase()),
+	);
+	const unique = [...new Set(extras)].filter(
+		(phrase) => !base.toLowerCase().includes(phrase.toLowerCase()),
+	);
+	const describe = (phrases, labels) =>
+		base +
+		(phrases.length
+			? " " + audience + " can also " + phrases.join(" and ") + "."
+			: "") +
+		(labels.length
+			? " Try " +
+				labels.map((label) => "“" + label + "”").join(" or ") +
+				"."
+			: "");
+	const added = [];
+	const found = [];
+	for (const label of options) {
+		if (describe([], [label]).length <= 280) {
+			found.push(label);
+			break;
+		}
 	}
-	if (additions.length)
-		summary +=
-			" " + audience + " can also " + additions.join(" and ") + ".";
-	const techStack = [
-		...new Set(
-			[
-				...stack,
-				...[...packages]
-					.filter(([name]) => imports.has(name))
-					.map(([, label]) => label),
-			].filter(Boolean),
-		),
-	].slice(0, 8);
+	for (const phrase of unique) {
+		if (added.length + found.length >= 2) break;
+		if (describe([...added, phrase], found).length <= 280)
+			added.push(phrase);
+	}
+	for (const label of options) {
+		if (added.length + found.length >= 2) break;
+		if (
+			!found.includes(label) &&
+			describe(added, [...found, label]).length <= 280
+		)
+			found.push(label);
+	}
+	const summary = describe(added, found);
+	const techStack = [];
+	const known = [...packages]
+		.filter(([name]) => imports.has(name))
+		.map(([, label]) => label);
+	const novel = [...new Set(discovered)]
+		.filter(
+			(name) =>
+				publicName(name) &&
+				!packages.has(name) &&
+				!supporting.has(name),
+		)
+		.sort();
+	for (const name of [...stack, ...novel.slice(0, 3), ...known, ...novel]) {
+		if (
+			name &&
+			!techStack.some((item) => item.toLowerCase() === name.toLowerCase())
+		)
+			techStack.push(name);
+		if (techStack.length === 10) break;
+	}
 	if (
 		summary.length < 25 ||
 		summary.length > 280 ||
@@ -299,6 +572,8 @@ export function portfolio(root) {
 		app.ui.includes("SavingsGoalsView") && "follow savings goals",
 	].filter(Boolean);
 	return compose({
+		controls: app.controls,
+		discovered: [...app.discovered, ...api.discovered],
 		ui: app.ui,
 		imports,
 		audience: "Users",
