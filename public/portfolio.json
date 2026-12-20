@@ -1,0 +1,4 @@
+{
+	"summary": "Track cash flow, compare spending with category budgets and follow savings goals. The full app supports read-only bank imports. The public demo stores sample transactions in the browser.",
+	"techStack": ["React", "TypeScript", "NestJS", "Prisma", "PostgreSQL"]
+}
