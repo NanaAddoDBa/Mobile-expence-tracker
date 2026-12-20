@@ -1,4 +1,12 @@
 {
-	"summary": "Track cash flow, compare spending with category budgets and follow savings goals. The full app supports read-only bank imports. The public demo stores sample transactions in the browser.",
-	"techStack": ["React", "TypeScript", "NestJS", "Prisma", "PostgreSQL"]
+	"summary": "Use sample transactions in your browser to track cash flow, compare spending with budgets, and follow savings goals. The full app also supports read-only bank imports.",
+	"techStack": [
+		"React",
+		"TypeScript",
+		"NestJS",
+		"Prisma",
+		"PostgreSQL",
+		"D3.js",
+		"Tailwind CSS"
+	]
 }
